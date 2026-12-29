@@ -35,8 +35,8 @@ jobs:
         id: sign
         if: ${{ env.MOD_KEY != '' }}
         run: |
-          curl -fsSLO https://raw.githubusercontent.com/ggmolly/PhigrosPlusPlus/main/scripts/sign-mod.mjs
-          node sign-mod.mjs "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" mod.zip
+          curl -fsSLO https://raw.githubusercontent.com/ggmolly/PhigrosPlusPlus/main/scripts/mod.mjs
+          node mod.mjs sign "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" mod.zip
           test -f mod.zip.sig && echo "signed=true" >> "$GITHUB_OUTPUT"
 
       - name: Create release
