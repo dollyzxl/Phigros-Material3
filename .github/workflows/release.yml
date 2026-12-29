@@ -11,6 +11,8 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    env:
+      MOD_KEY: ${{ secrets.MOD_KEY }}
     steps:
       - uses: actions/checkout@v4
 
@@ -31,9 +33,7 @@ jobs:
 
       - name: Sign mod.zip
         id: sign
-        if: ${{ secrets.MOD_KEY != '' }}
-        env:
-          MOD_KEY: ${{ secrets.MOD_KEY }}
+        if: ${{ env.MOD_KEY != '' }}
         run: |
           curl -fsSLO https://raw.githubusercontent.com/ggmolly/PhigrosPlusPlus/main/scripts/sign-mod.mjs
           node sign-mod.mjs "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" mod.zip
