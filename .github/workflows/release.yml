@@ -1,0 +1,55 @@
+name: Release mod
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax check
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq lua5.4
+          luac5.4 -p material3/init.lua
+
+      - name: Run mock tests
+        run: lua5.4 tests/mock_test.lua
+
+      - name: Build mod.zip
+        working-directory: material3
+        run: |
+          rm -f ../mod.zip
+          zip -r ../mod.zip . -x '*.DS_Store' -x 'md3-language.txt' -x 'md3-dump-*'
+          unzip -l ../mod.zip
+
+      - name: Sign mod.zip
+        id: sign
+        if: ${{ secrets.MOD_KEY != '' }}
+        env:
+          MOD_KEY: ${{ secrets.MOD_KEY }}
+        run: |
+          curl -fsSLO https://raw.githubusercontent.com/ggmolly/PhigrosPlusPlus/main/scripts/sign-mod.mjs
+          node sign-mod.mjs "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" mod.zip
+          test -f mod.zip.sig && echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          ASSETS="mod.zip"
+          if [ -f mod.zip.sig ]; then ASSETS="$ASSETS mod.zip.sig"; fi
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" $ASSETS --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" $ASSETS \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes
+          fi

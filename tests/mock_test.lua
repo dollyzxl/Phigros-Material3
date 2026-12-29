@@ -1,0 +1,283 @@
+-- Mock 环境加载 material3/init.lua，验证主要运行路径（不依赖 Unity 真机）
+-- 用法：lua tests/mock_test.lua [init.lua 路径]
+local scriptSource = debug.getinfo(1, "S").source:match("^@(.*)$") or ""
+local scriptDir = scriptSource:match("^(.*)/") or "."
+local path = arg[1] or (scriptDir .. "/../material3/init.lua")
+
+local handlers = {}
+local timers = {}
+local afterQueue = {}
+local settingsMap = {}
+local buttons = {}
+local rows = {}
+local destroyed = {}
+
+local function mockComponent(kind, go)
+    local c = {
+        __kind = kind, gameObject = go, transform = nil,
+        color = { 1, 1, 1, 1 }, enabled = true, raycastTarget = false,
+        type = 0, sprite = nil, text = "", fontSize = 28, alignment = 0,
+        font = nil, targetGraphic = nil, interactable = true,
+        anchoredPosition = { 0, 0 }, sizeDelta = { 0, 0 },
+    }
+    c.transform = {
+        gameObject = go, parent = nil, childCount = 0,
+        anchoredPosition = { 0, 0 }, sizeDelta = { 0, 0 },
+        rect = { m_Width = 1000, m_Height = 100, width = 1000, height = 100 },
+        SetParent = function() end,
+        GetChild = function() return nil end,
+        Find = function() return nil end,
+    }
+    go.transform = c.transform
+    return c
+end
+
+local nextId = 1
+local function mockGO(name)
+    local go = { name = name or "go", __id = nextId }
+    nextId = nextId + 1
+    local comps = {}
+    go.GetInstanceID = function() return go.__id end
+    go.GetComponent = function(_, cls)
+        local kind = type(cls) == "table" and cls.__kindName or "Unknown"
+        return comps[kind]
+    end
+    go.AddComponent = function(_, cls)
+        local kind = type(cls) == "table" and cls.__kindName or ("C" .. tostring(#comps))
+        local c = mockComponent(kind, go)
+        comps[kind] = c
+        return c
+    end
+    go.SetActive = function() end
+    go.transform = { gameObject = go, childCount = 0, SetParent = function() end, GetChild = function() return nil end }
+    return go
+end
+
+local function classProxy(name)
+    return setmetatable({ __kindName = name }, {
+        __index = function(_, k)
+            if k == "Object" then return classProxy("Object") end
+            return classProxy(name .. "." .. k)
+        end,
+        __call = function(_, ...)
+            if name:match("GameObject$") then return mockGO(...) end
+            return mockComponent(name, mockGO(name))
+        end,
+    })
+end
+
+local UE = setmetatable({}, {
+    __index = function(_, k)
+        if k == "Object" then
+            return {
+                FindObjectsOfType = function()
+                    local arr = {}; arr.Length = 0; return arr
+                end,
+                FindObjectOfType = function() return nil end,
+                Destroy = function(o) destroyed[#destroyed + 1] = o end,
+                DestroyImmediate = function() end,
+            }
+        end
+        if k == "Font" then
+            return { CreateDynamicFontFromOSFont = function() return { name = "sans" } end }
+        end
+        if k == "Application" then return { OpenURL = function() end } end
+        return classProxy("UnityEngine." .. k)
+    end,
+})
+
+_G.CS = { UnityEngine = UE }
+_G.il2cpp = {
+    alive = function(o) return o ~= nil and not o.__dead end,
+    is = function() return true end,
+    typeof = function() return {} end,
+}
+_G.phigrospp = {
+    root = "/tmp/phigrospp-test",
+    dir = function() return "/tmp/phigrospp-test/material3/" end,
+    emit = function(ev, ...)
+        for _, h in ipairs(handlers[ev] or {}) do h(...) end
+    end,
+    write = function(p, d)
+        _G.__fs = _G.__fs or {}
+        _G.__fs[p] = d
+        _G.__lastWrite = { p = p, n = #d }
+    end,
+    read = function(p)
+        if _G.__fs and _G.__fs[p] ~= nil then return _G.__fs[p] end
+        error("missing file: " .. tostring(p))
+    end,
+    reload = function() _G.__reloaded = true end,
+    sprite = function(n, shape, border) return { tex = n, border = border } end,
+    ui = {
+        colours = { dark = { 0.02, 0.13, 0.17, 1 }, faint = { 1, 1, 1, 0.08 }, white = { 1, 1, 1, 1 } },
+        -- 原始 kit 行为：bar 返回 LeanPolygon 组件；tappable 加 Button
+        bar = function(parent, name, pos, size, colour)
+            local go = mockGO(name)
+            local lean = go:AddComponent({ __kindName = "LeanPolygon" })
+            lean.color = colour
+            lean.raycastTarget = false
+            lean.size = size
+            return lean
+        end,
+        tappable = function(shape, fn)
+            local go = shape.gameObject
+            local btn = go:AddComponent({ __kindName = "Button" })
+            shape.raycastTarget = true
+            btn.onClick = {}
+            return btn
+        end,
+        text = function(parent, name, font, pos, size, fs, align, pivot)
+            local go = mockGO(name)
+            return go:AddComponent({ __kindName = "Text" })
+        end,
+        rect = function(parent, name, pos, size, colour, pivot)
+            local go = mockGO(name)
+            local img = go:AddComponent({ __kindName = "Image" })
+            img.color = colour
+            return img
+        end,
+        place = function(parent, name, kind, pos, size, pivot)
+            local go = mockGO(name)
+            local kn = kind and kind.__kindName or "Rect"
+            return go:AddComponent({ __kindName = kn })
+        end,
+    },
+}
+_G.on = function(ev, fn)
+    handlers[ev] = handlers[ev] or {}
+    table.insert(handlers[ev], fn)
+end
+_G.after = function(d, fn) table.insert(afterQueue, fn) end
+_G.every = function(d, fn) table.insert(timers, { d = d, fn = fn }); return function() end end
+_G.toast = function(msg) print("  [toast]", tostring(msg):sub(1, 80)) end
+_G.scene = function() return "SongSelector" end
+local clock = 0
+_G.now = function() clock = clock + 0.1; return clock end
+
+local function makeGetter(default)
+    local v = default
+    return function(x)
+        if x ~= nil then v = x end
+        return v
+    end
+end
+_G.setting = function(label, default, opts)
+    local g = makeGetter(default)
+    settingsMap[label] = g
+    return g
+end
+_G.category = function() end
+_G.button = function(label, fn) buttons[type(label) == "function" and "<dyn>" or label] = fn end
+_G.link = function() end
+_G.row = function(h, draw) rows[#rows + 1] = draw end
+_G.hook = function() return 1 end
+_G.unhook = function() end
+
+local function flushAfter(limit)
+    limit = limit or 50
+    while #afterQueue > 0 and limit > 0 do
+        local f = table.remove(afterQueue, 1)
+        f()
+        limit = limit - 1
+    end
+end
+
+-- 加载
+local ok, err = pcall(dofile, path)
+assert(ok, "加载失败: " .. tostring(err))
+print("✓ mod 加载无错误")
+
+assert(_G.MD3 and _G.MD3.version, "MD3 API 未发布")
+local primary = _G.MD3.color("primary")
+assert(type(primary) == "table" and primary[1] > 0.5, "primary 色异常")
+print("✓ MD3 API 可用, primary =", table.concat(primary, ","))
+
+-- 模拟创建一个深色斜切行
+local ui = _G.phigrospp.ui
+local lean = ui.bar(nil, "test-row", { 0, 0 }, { 600, 110 }, { 0.02, 0.13, 0.17, 1 })
+ui.tappable(lean, function() end)
+flushAfter()
+assert(lean.color[4] == 0, "原 LeanPolygon 应被隐藏, alpha=" .. tostring(lean.color[4]))
+local img = lean.gameObject:GetComponent(UE.UI.Image)
+assert(img and img.sprite and img.type == 1, "应添加圆角 Sliced Image")
+print("✓ 深色行被替换为圆角卡片, radius sprite border =", img.sprite.border)
+
+-- 语义色保留
+local diff = ui.bar(nil, "IN", { 0, 0 }, { 120, 70 }, { 0.77, 0.23, 0.2, 1 })
+flushAfter()
+local dimg = diff.gameObject:GetComponent(UE.UI.Image)
+assert(dimg and math.abs(dimg.color[1] - 0.77) < 0.02, "语义色应保留, got " .. tostring(dimg and dimg.color[1]))
+print("✓ 难度色不被错误映射")
+
+-- 设置变更：圆角档位（默认英文 UI）
+local emit = _G.phigrospp.emit
+assert(settingsMap["Corner radius"], "英文圆角设置未注册")
+settingsMap["Corner radius"]("Rounded 28")
+emit("setting", "Corner radius", "Rounded 28")
+flushAfter()
+print("✓ 切换圆角档位无错误")
+
+-- 语言切换：写入偏好（不自动重载）
+settingsMap["Language / 语言"]("简体中文")
+emit("setting", "Language / 语言", "简体中文")
+local langFile = "/tmp/phigrospp-test/md3-language.txt"
+assert(_G.__fs and _G.__fs[langFile] == "zh", "语言偏好未保存")
+print("✓ 语言切换保存为 zh（重载后生效）")
+
+-- 扫描 / dump / 重置按钮
+for _, name in ipairs({
+    "Rescan current screen now",
+    "Export current UI hierarchy (for feedback)",
+    "Restore all changes",
+}) do
+    local fn = buttons[name]
+    assert(fn, "缺少按钮: " .. name)
+    local ok2, e2 = pcall(fn)
+    assert(ok2, "按钮 " .. name .. " 报错: " .. tostring(e2))
+    flushAfter()
+end
+assert(_G.__lastWrite and _G.__lastWrite.p:find("md3-dump", 1, true), "dump 文件未写入")
+print("✓ 扫描 / 导出 / 还原 按钮均正常, dump 字节:", _G.__lastWrite.n)
+
+-- 预览 row
+assert(#rows > 0, "缺少预览 row")
+local area = { transform = {}, rect = { m_Width = 1000 } }
+local ok3, e3 = pcall(rows[1], area, {})
+assert(ok3, "预览绘制报错: " .. tostring(e3))
+print("✓ 设置页预览绘制正常")
+
+-- 关闭开关 -> destroy/还原
+settingsMap["Enable Material You theme"](false)
+emit("setting", "Enable Material You theme", false)
+flushAfter()
+assert(#destroyed > 0, "关闭时应销毁运行时添加的 Image")
+print("✓ 关闭主题时还原并销毁添加的组件")
+
+-- 重新开启
+settingsMap["Enable Material You theme"](true)
+emit("setting", "Enable Material You theme", true)
+flushAfter()
+print("✓ 重新开启正常")
+
+-- 重载按钮
+local reloadBtn = buttons["Reload mods"]
+assert(reloadBtn, "缺少重载按钮")
+pcall(reloadBtn)
+flushAfter()
+assert(_G.__reloaded, "重载按钮未调用 phigrospp.reload")
+print("✓ 重载按钮正常")
+
+-- 场景切换 + 心跳
+emit("scene", "SongSelector")
+flushAfter()
+for _, t in ipairs(timers) do t.fn() end
+print("✓ 场景切换与扫描心跳无错误")
+
+-- 按保存的语言偏好重新加载（模拟 mod reload）
+local ok4, e4 = pcall(dofile, path)
+assert(ok4, "中文重载失败: " .. tostring(e4))
+assert(settingsMap["圆角大小"], "中文 UI 标签未生效")
+print("✓ 按保存偏好重载为中文 UI")
+
+print("\n全部 mock 测试通过 ✅")

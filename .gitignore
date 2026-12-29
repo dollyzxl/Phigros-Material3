@@ -1,0 +1,18 @@
+# Build artifacts (uploaded to Releases, not committed)
+mod.zip
+mod.zip.sig
+
+# Signing secrets — NEVER commit the private seed
+*.key
+*.pem
+MOD_KEY
+mod-key.txt
+
+# Runtime files the mod writes on a device
+md3-language.txt
+md3-dump-*.txt
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
