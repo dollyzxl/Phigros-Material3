@@ -8,13 +8,13 @@ A **Material Design 3 (Material You)** dark theme for Phigros++, with bilingual 
 
 - Themes the built-in Phigros++ screens: mod catalog, settings, multiplayer rooms, friends, leaderboards, PhiZone, editor and dialogs.
 - Any other mod that draws with the official `phigrospp.ui` kit follows the theme automatically.
-- Conservative opt-in scanning adds rounded corners to plain panels/buttons from other mods and the base game (experimental).
+- An optional conservative scan (**off by default**) rounds only large plain container panels of non-UI-kit mods; transparent button hit areas, tabs, sliders and Phigros++ screens are never recolored.
 - Exposes `_G.MD3` plus `md3:ready` / `md3:changed` events so mod authors can adapt explicitly.
 - Bilingual English / 简体中文 settings; **English is the default**. Pick a language in settings, then press **Reload mods**.
 
 - 适配 Phigros++ 自建界面：Mods 目录、设置、多人房间、好友、排行榜、PhiZone、编辑器与弹窗。
 - 所有使用官方 `phigrospp.ui` 组件的其他 mod 自动跟随主题。
-- 提供保守的可选扫描，为其他 mod 与游戏原生纯色底板补圆角（实验性）。
+- 提供默认关闭的保守扫描，仅处理未使用 UI kit 的 mod 的大型纯色容器底板；透明按钮热区、标签栏、滑块与 Phigros++ 界面不会被改色。
 - 暴露 `_G.MD3` API 与 `md3:ready` / `md3:changed` 事件，方便 mod 作者主动适配。
 - 设置支持 English / 简体中文，**默认英语**；在设置中切换语言后点击 **Reload mods（重载 mod）** 生效。
 
@@ -76,7 +76,7 @@ Open **Phigros++ Settings → Material You**. Labels below are English (default)
 | Card opacity | 卡片不透明度 | 50–100%; lower reveals more background art. / 越低越透出背景插画。 |
 | Card outline | 卡片描边 | Thin M3 outlineVariant border (experimental). / M3 细描边（实验）。 |
 | Adapt Phigros++ & UI-kit mods | 适配 Phigros++ 界面与 UI kit mod | Wraps `phigrospp.ui` primitives; keep on. / 包装官方 UI 原语，建议开启。 |
-| Scan other screens | 扫描其他界面（实验性） | Conservative rounded corners for plain panels. / 严格筛选的纯色底板圆角。 |
+| Scan other surfaces | 扫描其他底板（实验性） | Off by default; only large plain container panels. Hit areas/tabs/sliders are skipped. / 默认关闭，仅处理大型容器底板，跳过点击热区、标签与滑块。 |
 | Scan interval | 扫描间隔 | Seconds between scans. / 扫描间隔秒数。 |
 | Pause during gameplay | 打歌时停用扫描 | Fully skips the `Level` scene. / 在 Level 打歌场景完全跳过。 |
 | System sans-serif font | 系统无衬线字体（实验性） | May cause missing glyphs; turn off if so. / 若缺字请关闭。 |
@@ -154,7 +154,7 @@ Releases are built by GitHub Actions when a `v*` tag is pushed. To sign (require
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/ggmolly/PhigrosPlusPlus/main/scripts/mod.mjs
 node mod.mjs keygen                               # prints the secret seed once / 生成密钥对
-MOD_KEY=<seed> node mod.mjs sign dollyzxl/Phigros-Material3 v1.1.0 mod.zip
+MOD_KEY=<seed> node mod.mjs sign dollyzxl/Phigros-Material3 v1.1.1 mod.zip
 ```
 
 Store the private seed only as the repository secret `MOD_KEY`; never commit it. To be listed in the in-game catalog, open a PR to `registry.txt` in [`ggmolly/PhigrosPlusPlus`](https://github.com/ggmolly/PhigrosPlusPlus) with `<github-user>:<public-key>` and `<owner>/<repo>`.

@@ -225,6 +225,77 @@ local langFile = "/tmp/phigrospp-test/md3-language.txt"
 assert(_G.__fs and _G.__fs[langFile] == "zh", "语言偏好未保存")
 print("✓ 语言切换保存为 zh（重载后生效）")
 
+-- 回归 v1.1.1：无贴图 Button 热区 / 标签栏 / 控件零件不得被扫描填黑
+do
+    local function scanNode(name, w, h, withImage, withButton, color)
+        local go = mockGO(name)
+        go.activeInHierarchy = true
+        local img
+        if withImage then
+            img = go:AddComponent(UE.UI.Image)
+            img.color = color or { 0, 0, 0, 1 } -- 模拟真机：透明热区被回读成黑色不透明
+            img.type = 1
+        end
+        if withButton then go:AddComponent(UE.UI.Button) end
+        local tr = go.transform
+        tr.rect = { m_Width = w, m_Height = h, width = w, height = h }
+        tr.childCount, tr.children = 0, {}
+        tr.GetChild = function(_, i)
+            local ch = tr.children[i + 1]
+            return ch and ch.transform or nil
+        end
+        return { go = go, tr = tr, img = img }
+    end
+    local function attach(parent, kids)
+        parent.tr.children = {}
+        for i, k in ipairs(kids) do
+            parent.tr.children[i] = k.go
+            k.tr.parent = parent.tr
+        end
+        parent.tr.childCount = #kids
+    end
+
+    local tabBtn = scanNode("Button", 144, 80, true, true)
+    local tab = scanNode("Tab", 159, 80)
+    attach(tab, { tabBtn })
+    local tabs = scanNode("Tabs", 0, 80)
+    attach(tabs, { tab })
+    local scroll = scanNode("phigrospp:Scroll", 1348, 80, true)
+    attach(scroll, { tabs })
+    local tabBar = scanNode("TabBar", 1348, 80)
+    attach(tabBar, { scroll })
+
+    local sw = scanNode("phigrospp-mods-switch", 210, 128, true, true)
+    local fill = scanNode("Fill", 195, 20, true)
+    local kitRow = scanNode("phigrospp-custom-row", 800, 120, true)
+    local card = scanNode("M3CardPanel", 600, 240, true)
+
+    local root = scanNode("Canvas", 1920, 1080)
+    attach(root, { tabBar, sw, fill, kitRow, card })
+
+    UE.Object = {
+        FindObjectsOfType = function()
+            return { Length = 1, [0] = { transform = root.tr, isActiveAndEnabled = true } }
+        end,
+        FindObjectOfType = function() return nil end,
+        Destroy = function(o) destroyed[#destroyed + 1] = o end,
+        DestroyImmediate = function() end,
+    }
+
+    buttons["Rescan current screen now"]()
+    flushAfter()
+
+    assert(tabBtn.img.sprite == nil, "标签 Button 热区不应被替换 sprite")
+    assert(tabBtn.img.color[1] == 0 and tabBtn.img.color[4] == 1, "标签热区颜色不应被改")
+    assert(sw.img.sprite == nil, "phigrospp 开关热区不应被扫描处理")
+    assert(fill.img.sprite == nil, "滑块 Fill 不应被扫描处理")
+    assert(kitRow.img.sprite == nil, "phigrospp 子树应由 UI-kit hook 负责，扫描跳过")
+    assert(card.img.sprite ~= nil and card.img.type == 1, "大型容器底板应被保守圆角处理")
+
+    UE.Object = nil -- 恢复 metatable 提供的默认 Object 桩
+    print("✓ 标签热区/控件/Phigros++ 子树跳过，容器底板仍处理（黑块回归）")
+end
+
 -- 扫描 / dump / 重置按钮
 for _, name in ipairs({
     "Rescan current screen now",

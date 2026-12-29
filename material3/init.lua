@@ -17,7 +17,7 @@
     作者：（你的名字）  许可：MIT
 --]]
 
-local MD3_VERSION = "1.1.0"
+local MD3_VERSION = "1.1.1"
 local TAB = "Material You" -- 品牌名，不翻译
 
 local UE = CS.UnityEngine
@@ -71,8 +71,8 @@ local STRINGS = {
         outlineHint = "Adds a thin M3 outlineVariant border (experimental).",
         kit = "Skin Phigros++ screens and UI-kit mods",
         kitHint = "Wraps the official UI components, so rooms, friends, editor, mod catalog and mods using the UI kit follow the theme.",
-        scan = "Scan other screens (experimental)",
-        scanHint = "Adds rounded corners to plain buttons/backgrounds of other mods and the base game, filtered by name and size. Covers and judgements are untouched.",
+        scan = "Scan other surfaces (experimental)",
+        scanHint = "Off by default. Conservatively rounds large plain container panels of non-UI-kit mods. Transparent button hit areas, tabs, sliders and Phigros++ screens are never recolored. Use “Rescan now” to run once.",
         interval = "Scan interval",
         seconds = "s",
         inSong = "Pause scanning during songs",
@@ -109,8 +109,8 @@ local STRINGS = {
         outlineHint = "在卡片边缘叠加 M3 outlineVariant 细描边（实验）。",
         kit = "适配 Phigros++ 界面与 UI kit mod",
         kitHint = "包装官方界面组件，多人/好友/编辑器/Mods 目录及使用 UI kit 的 mod 自动生效。",
-        scan = "扫描其他界面（实验性）",
-        scanHint = "定时为其他 mod 与游戏原生的纯色按钮/底板加圆角，按名称与尺寸筛选，不改封面与判定。",
+        scan = "扫描其他底板（实验性）",
+        scanHint = "默认关闭。仅保守处理未使用 UI kit 的 mod 的大型纯色容器底板；透明按钮热区、标签栏、滑块与 Phigros++ 界面绝不会被改色。可用“立即重新扫描”手动执行一次。",
         interval = "扫描间隔",
         seconds = "秒",
         inSong = "打歌时停用扫描",
@@ -365,7 +365,7 @@ local function newInstance()
         surfaceAlpha = 0.86,
         outline = false,
         kitAdapt = true,
-        nativeScan = true,
+        nativeScan = false,
         scanInterval = 3,
         inSongOff = true,
         useFont = false,
@@ -658,15 +658,23 @@ local function newInstance()
     -- 场景扫描（其他 mod / 原生 uGUI 兜底）
     -- ------------------------------------------------------------------------
 
+    -- 命中即跳过：美术资源、判定与遮罩，以及滑块/开关/滚动条等控件零件
     local NAME_SKIP = {
         "cover", "jacket", "illust", "artwork", "banner", "thumb", "icon", "logo",
         "avatar", "background", "bgimage", "video", "movie", "rawimage", "note",
         "judgeline", "judge", "hit", "particle", "mask", "blur", "vignette",
+        "fill", "viewport", "content", "scrollbar", "handle", "knob", "track",
+        "slider", "toggle", "switch", "checkbox", "checkmark", "radio", "onicon",
+        "officon", "indicator", "progress", "tabbar", "tabscroll", "tab",
     }
-    local NAME_HINT = {
-        "button", "btn", "item", "cell", "card", "plate", "row", "bar", "panel",
-        "frame", "chip", "tile", "option", "tab", "slider", "switch", "checkbox",
+    -- 仅对“明确是容器底板”的无贴图节点考虑换圆角
+    local NAME_CONTAINER = {
+        "panel", "card", "row", "cell", "item", "plate", "frame", "chip", "tile",
+        "surface", "sheet", "dialog", "modal", "window", "box", "bar", "option",
     }
+    -- Phigros++ 自建 UI 与游戏原生标签栏：由 UI-kit hook 与原生动画负责，
+    -- 兜底扫描整棵子树跳过（透明点击热区就在这些节点下）。
+    local NAME_PROTECT = { "phigrospp", "tabbar", "settingtab", "tabscroll" }
 
     local function nameHas(name, list)
         name = string.lower(tostring(name))
@@ -686,43 +694,38 @@ local function newInstance()
         return w, h
     end
 
+    -- 注意：真机 IL2CPP 桥接回读 Image.color 可能不可靠（透明热区被读成
+    -- 黑色不透明），因此这里不依据颜色/alpha 放行，只看结构、命名与组件。
     function M.scanTransform(root, budget)
-        local stack = { root }
+        local stack = { { t = root, protected = nameHas(root and root.name, NAME_PROTECT) } }
         local count = 0
         while #stack > 0 and count < budget do
-            local t = table.remove(stack)
+            local node = table.remove(stack)
+            local t = node.t
             count = count + 1
             pcall(function()
                 local go = t.gameObject
                 if go and go.activeInHierarchy then
+                    local protected = node.protected or nameHas(go.name, NAME_PROTECT)
                     local img = go:GetComponent(UE.UI.Image)
-                    if img and il2cpp.alive(img) then
+                    if img and il2cpp.alive(img) and not protected then
                         local id = go:GetInstanceID()
                         if not M.records[id] then
-                            local usable = false
                             local w, h = rectSize(t)
-                            local col = img.color
-                            local alpha = col and col[4] or 1
                             local hasSprite = img.sprite ~= nil and il2cpp.alive(img.sprite)
                             local hasButton = false
                             local btn = go:GetComponent(UE.UI.Button)
                             if btn and il2cpp.alive(btn) then hasButton = true end
                             local nm = go.name
 
-                            if alpha > 0.08 and not hasSprite and h >= 26 and h <= 220
-                                and w >= 70 and h < 900 and w < 1900
-                                and not nameHas(nm, NAME_SKIP)
-                                and (hasButton or nameHas(nm, NAME_HINT)) then
-                                usable = true
-                            end
+                            local isControl = nameHas(nm, NAME_SKIP)
+                            local isContainer = nameHas(nm, NAME_CONTAINER)
 
-                            if usable then
-                                local fill
-                                if M.nativeColor then
-                                    fill = M.role("surfaceContainerHigh", M.surfaceAlpha * 0.92)
-                                else
-                                    fill = { col[1], col[2], col[3], alpha }
-                                end
+                            -- 无贴图的 Button 几乎都是透明点击热区 / ColorTint
+                            -- targetGraphic；滑块填充、视口遮罩等同理，一律不碰。
+                            if not hasSprite and not hasButton and not isControl and isContainer
+                                and h >= 44 and h <= 420 and w >= 180 and w < 1900 then
+                                local fill = M.role("surfaceContainerHigh", M.surfaceAlpha * 0.92)
                                 M.styleImage(img, fill, radiusFor(h), id)
                                 local rec = M.records[id]
                                 if rec then
@@ -735,7 +738,12 @@ local function newInstance()
                     local n = t.childCount
                     for i = 0, n - 1 do
                         local ch = t:GetChild(i)
-                        if ch then stack[#stack + 1] = ch end
+                        if ch then
+                            stack[#stack + 1] = {
+                                t = ch,
+                                protected = protected or nameHas(ch.name, NAME_PROTECT),
+                            }
+                        end
                     end
                 end
             end)
@@ -743,10 +751,10 @@ local function newInstance()
         return count
     end
 
-    function M.scanNow()
+    function M.scanNow(force)
         if not M.active then return end
         if M.inSongOff and scene() == "Level" then return end
-        if not M.nativeScan then return end
+        if not M.nativeScan and not force then return end
         local canvases = {}
         pcall(function()
             local all = UE.Object.FindObjectsOfType(UE.Canvas)
@@ -1015,7 +1023,7 @@ local function buildSettings()
         tab = TAB, category = T.catCompat,
         hint = T.kitHint,
     })
-    settings.scan = setting(T.scan, true, {
+    settings.scan = setting(T.scan, false, {
         tab = TAB, category = T.catCompat,
         hint = T.scanHint,
     })
@@ -1035,7 +1043,7 @@ local function buildSettings()
     button(T.rescan, function()
         if instance then
             instance.lastScan = 0
-            local n = instance.scanNow()
+            local n = instance.scanNow(true)
             toast(T.scanDone .. tostring(n or 0))
         end
     end, { tab = TAB, category = T.catTools })
@@ -1112,7 +1120,7 @@ local function syncSettings(m)
     m.kitAdapt = settings.kit and settings.kit()
     if m.kitAdapt == nil then m.kitAdapt = true end
     m.nativeScan = settings.scan and settings.scan()
-    if m.nativeScan == nil then m.nativeScan = true end
+    if m.nativeScan == nil then m.nativeScan = false end
     m.scanInterval = settings.interval and settings.interval() or 3
     m.inSongOff = settings.inSong and settings.inSong()
     if m.inSongOff == nil then m.inSongOff = true end
