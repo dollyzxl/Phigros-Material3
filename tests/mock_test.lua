@@ -37,6 +37,22 @@ local function mockGO(name)
     local go = { name = name or "go", __id = nextId }
     nextId = nextId + 1
     local comps = {}
+    -- 真实 Unity 中 transform 唯一且不随 AddComponent 替换，这里保持稳定，
+    -- 以便测试构造的父子树、rect 与组件始终在同一个 transform 上。
+    local tr = {
+        gameObject = go, parent = nil, childCount = 0, children = {},
+        anchoredPosition = { 0, 0 }, sizeDelta = { 0, 0 },
+        localScale = { x = 1, y = 1, z = 1 },
+        rect = { m_Width = 100, m_Height = 60, width = 100, height = 60 },
+        SetParent = function() end,
+        SetAsFirstSibling = function() end,
+        GetChild = function(self, i)
+            local ch = tr.children[i + 1]
+            return ch and ch.transform or nil
+        end,
+        Find = function() return nil end,
+    }
+    go.transform = tr
     go.GetInstanceID = function() return go.__id end
     go.GetComponent = function(_, cls)
         local kind = type(cls) == "table" and cls.__kindName or "Unknown"
@@ -45,11 +61,13 @@ local function mockGO(name)
     go.AddComponent = function(_, cls)
         local kind = type(cls) == "table" and cls.__kindName or ("C" .. tostring(#comps))
         local c = mockComponent(kind, go)
+        -- mockComponent 会临时新建 transform；真机 transform 恒定，统一回稳定 tr
+        c.transform = tr
+        go.transform = tr
         comps[kind] = c
         return c
     end
     go.SetActive = function() end
-    go.transform = { gameObject = go, childCount = 0, SetParent = function() end, GetChild = function() return nil end }
     return go
 end
 
@@ -292,8 +310,85 @@ do
     assert(kitRow.img.sprite == nil, "phigrospp 子树应由 UI-kit hook 负责，扫描跳过")
     assert(card.img.sprite ~= nil and card.img.type == 1, "大型容器底板应被保守圆角处理")
 
+    -- v1.2.0：底部标签选中胶囊（只新增非射线装饰，不碰原热区）
+    local pills = {}
+    local realGO = mockGO
+    UE.GameObject = function(name)
+        local go = realGO(name)
+        if name == "md3-tab-pill" then
+            local rec = { go = go, parent = nil }
+            pills[#pills + 1] = rec
+            local origAdd = go.AddComponent
+            go.AddComponent = function(self, cls)
+                local c = origAdd(self, cls)
+                c.transform.SetParent = function(_, p) rec.parent = p end
+                return c
+            end
+        end
+        return go
+    end
+
+    local function makeTab(label, initSel, withAnimator)
+        local btn = scanNode("Button", 180, 80, true, true)
+        local root = scanNode("Tab", 150, 80)
+        root.go:AddComponent(UE.UI.Text).text = label
+        local setSel
+        if withAnimator then
+            local sel = initSel
+            setSel = function(v) sel = v end
+            local anim = btn.go:AddComponent(UE.Animator)
+            anim.GetBool = function(_, p)
+                if p == "Selected" then return sel end
+                error("unknown animator param")
+            end
+        end
+        attach(root, { btn })
+        return root, btn, setSel
+    end
+
+    local tab1, btn1, set1 = makeTab("Play", true, true)
+    local tab2, _, set2 = makeTab("Mods", false, true)
+    local arrow = makeTab("<", nil, false) -- 滚动箭头：无 Selected 参数，不得被装饰
+    attach(tabs, { tab, tab1, tab2, arrow })
+
+    local destroyBeforePill = #destroyed
+    assert(_G.MD3.refreshTabs() == true, "应找到选中标签并显示胶囊")
+    assert(#pills == 1, "应只创建一个胶囊, got " .. #pills)
+    local pillImg = pills[1].go:GetComponent(UE.UI.Image)
+    assert(pillImg and pillImg.raycastTarget == false, "胶囊不得拦截射线")
+    assert(pillImg.enabled == true and pillImg.type == 1, "胶囊应为启用的 Sliced 图")
+    assert(math.abs((pillImg.color[4] or 0) - 0.26) < 0.03, "胶囊应为半透明主题色")
+    assert(pills[1].parent == tab1.tr, "胶囊应挂到当前选中标签")
+    assert(pills[1].go.transform.sizeDelta[1] > 100, "胶囊宽度应取自热区尺寸")
+    assert(btn1.img.sprite == nil, "不得改动原 Button 热区 sprite")
+
+    _G.MD3.refreshTabs()
+    assert(#pills == 1, "重复同步应复用同一胶囊")
+
+    set1(false); set2(true)
+    assert(_G.MD3.refreshTabs() == true, "切换选中后应移动胶囊")
+    assert(#pills == 1 and pills[1].parent == tab2.tr, "胶囊应移动到新选中标签")
+
+    set2(false)
+    assert(_G.MD3.refreshTabs() == false, "无选中标签时应隐藏")
+    assert(pillImg.enabled == false, "胶囊应被隐藏而非删除")
+
+    settingsMap["Theme bottom tab bar"](false)
+    emit("setting", "Theme bottom tab bar", false)
+    flushAfter()
+    assert(#destroyed > destroyBeforePill, "关闭标签美化应销毁胶囊")
+    assert(_G.MD3.refreshTabs() == false, "关闭后不再同步标签")
+
+    set2(true)
+    settingsMap["Theme bottom tab bar"](true)
+    emit("setting", "Theme bottom tab bar", true)
+    flushAfter()
+    assert(#pills == 2 and pills[2].parent == tab2.tr, "重新开启后应在选中项重建胶囊")
+    UE.GameObject = nil
+
     UE.Object = nil -- 恢复 metatable 提供的默认 Object 桩
     print("✓ 标签热区/控件/Phigros++ 子树跳过，容器底板仍处理（黑块回归）")
+    print("✓ 底部标签 M3 选中胶囊：选中跟随/复用/隐藏/开关销毁重建，且不碰热区")
 end
 
 -- 扫描 / dump / 重置按钮

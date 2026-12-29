@@ -17,7 +17,7 @@
     作者：（你的名字）  许可：MIT
 --]]
 
-local MD3_VERSION = "1.1.1"
+local MD3_VERSION = "1.2.0"
 local TAB = "Material You" -- 品牌名，不翻译
 
 local UE = CS.UnityEngine
@@ -69,6 +69,8 @@ local STRINGS = {
         alphaHint = "Lower shows more cover art; higher looks closer to native M3 cards.",
         outline = "Card outline",
         outlineHint = "Adds a thin M3 outlineVariant border (experimental).",
+        tabs = "Theme bottom tab bar",
+        tabsHint = "Shows a Material 3 pill behind the selected settings tab. It only adds a non-raycast decoration and never changes the transparent hit areas; turn off to remove it.",
         kit = "Skin Phigros++ screens and UI-kit mods",
         kitHint = "Wraps the official UI components, so rooms, friends, editor, mod catalog and mods using the UI kit follow the theme.",
         scan = "Scan other surfaces (experimental)",
@@ -107,6 +109,8 @@ local STRINGS = {
         alphaHint = "越低越能透出背景插画，越高越接近原生 M3 卡片。",
         outline = "卡片描边",
         outlineHint = "在卡片边缘叠加 M3 outlineVariant 细描边（实验）。",
+        tabs = "美化底部标签栏",
+        tabsHint = "在当前选中的设置标签后显示 M3 胶囊指示；只新增不拦截点击的装饰，不改动透明热区，关闭即移除。",
         kit = "适配 Phigros++ 界面与 UI kit mod",
         kitHint = "包装官方界面组件，多人/好友/编辑器/Mods 目录及使用 UI kit 的 mod 自动生效。",
         scan = "扫描其他底板（实验性）",
@@ -369,12 +373,17 @@ local function newInstance()
         scanInterval = 3,
         inSongOff = true,
         useFont = false,
+        tabSkin = true,        -- 底部原生/注入标签栏选中胶囊
         records = {},          -- [instanceID] = 还原信息
         font = nil,
         lastScan = 0,
         scanSerial = 0,
         listeners = {},
         patched = false,
+        pill = nil,            -- 标签栏 M3 选中指示胶囊（单例，新增 GO）
+        tabBars = nil,
+        tabBarsAt = 0,
+        lastTabSync = 0,
     }
 
     function M.role(name, alpha)
@@ -652,6 +661,191 @@ local function newInstance()
     function M.restoreAll()
         for _, rec in pairs(M.records) do M.restoreRecord(rec) end
         M.records = {}
+        M.clearPills()
+    end
+
+    -- ------------------------------------------------------------------------
+    -- 底部标签栏 M3 选中胶囊（原生 tab 与 Phigros++ 注入 tab 共用）
+    --
+    -- 真机里每个标签是「Text + 透明 Button 热区」，选中态由原生 Animator 的
+    -- Selected 参数驱动；Image.color 回读不可信，文字色也会被动画持续覆盖。
+    -- 因此这里不修改任何原有 Graphic，只新增一个不接收射线的圆角底板，在
+    -- 选中标签之间移动；关闭/还原/卸载时直接销毁新增节点即可完全复原。
+    -- ------------------------------------------------------------------------
+
+    local function tabRect(t)
+        local w, h = 120, 80
+        pcall(function()
+            local r = t.rect
+            w = r.m_Width or r.width or w
+            h = r.m_Height or r.height or h
+        end)
+        return w, h
+    end
+
+    function M.findTabBars()
+        local bars, seen = {}, {}
+        local function walk(root, depth, budget)
+            if depth > 8 or budget.n <= 0 or not root then return end
+            budget.n = budget.n - 1
+            pcall(function()
+                local go = root.gameObject
+                if go and go.activeInHierarchy then
+                    local nm = string.lower(tostring(go.name or ""))
+                    if nm:find("tabbar", 1, true) then
+                        local id = go:GetInstanceID()
+                        if not seen[id] then
+                            seen[id] = true
+                            bars[#bars + 1] = root
+                        end
+                        return -- 标签栏内部不会再嵌套第二个 TabBar
+                    end
+                    local n = root.childCount
+                    for i = 0, n - 1 do walk(root:GetChild(i), depth + 1, budget) end
+                end
+            end)
+        end
+        pcall(function()
+            local all = UE.Object.FindObjectsOfType(UE.Canvas)
+            if all then
+                local n = all.Length or #all
+                for i = 0, n - 1 do
+                    local c = all[i]
+                    if c and il2cpp.alive(c) and c.isActiveAndEnabled then
+                        walk(c.transform, 0, { n = 1200 })
+                    end
+                end
+            end
+        end)
+        return bars
+    end
+
+    -- 仅当能从 Animator 读到布尔 Selected 时才认定为可适配标签；
+    -- 左右滚动箭头等没有该参数的按钮返回 nil，不会被加装饰。
+    local function tabSelected(btnGo, rootGo)
+        local anim
+        pcall(function() anim = btnGo:GetComponent(UE.Animator) end)
+        if not anim then
+            pcall(function() anim = rootGo:GetComponent(UE.Animator) end)
+        end
+        if not anim then return nil end
+        local ok, v = pcall(function() return anim:GetBool("Selected") end)
+        if ok and type(v) == "boolean" then return v end
+        return nil
+    end
+
+    function M.findSelectedTab(bar)
+        local best
+        local budget = { n = 600 }
+        local function walk(t, depth)
+            if depth > 14 or budget.n <= 0 or not t then return end
+            budget.n = budget.n - 1
+            pcall(function()
+                local go = t.gameObject
+                if go and go.activeInHierarchy then
+                    local btn = go:GetComponent(UE.UI.Button)
+                    if btn and il2cpp.alive(btn) then
+                        local root = t.parent
+                        local rootGo = root and root.gameObject
+                        local txt = rootGo and rootGo:GetComponent(UE.UI.Text)
+                        local label = txt and tostring(txt.text or "") or ""
+                        if #label > 0 and tabSelected(go, rootGo) == true then
+                            local bw, bh = tabRect(t)
+                            local rw, rh = tabRect(root)
+                            best = {
+                                root = root,
+                                w = bw > 0 and bw or rw,
+                                h = bh > 0 and bh or rh,
+                            }
+                        end
+                    end
+                    local n = t.childCount
+                    for i = 0, n - 1 do
+                        if not best then walk(t:GetChild(i), depth + 1) end
+                    end
+                end
+            end)
+        end
+        walk(bar, 0)
+        return best
+    end
+
+    function M.ensurePill()
+        if M.pill and M.pill.img and il2cpp.alive(M.pill.img) then return M.pill end
+        M.pill = nil
+        pcall(function()
+            local go = UE.GameObject("md3-tab-pill")
+            local img = go:AddComponent(UE.UI.Image)
+            img.raycastTarget = false
+            img.sprite = roundedSprite(28)
+            pcall(function() img.type = 1 end) -- Image.Type.Sliced
+            M.pill = { go = go, img = img, t = go.transform }
+        end)
+        return M.pill
+    end
+
+    function M.clearPills()
+        if M.pill then
+            pcall(function()
+                if M.pill.go and il2cpp.alive(M.pill.go) then
+                    UE.Object.Destroy(M.pill.go)
+                end
+            end)
+            M.pill = nil
+        end
+        M.tabBars = nil
+        M.tabBarsAt = 0
+    end
+
+    -- force=true 时跳过节流与 TabBar 缓存（切场景/手动刷新/改开关后）
+    function M.syncTabs(force)
+        if not M.active or not M.tabSkin then return false end
+        if M.inSongOff and scene() == "Level" then return false end
+        local ts = now()
+        if not force and ts - M.lastTabSync < 0.5 then return false end
+        M.lastTabSync = ts
+
+        if force or not M.tabBars or ts - M.tabBarsAt > 2 then
+            M.tabBars = M.findTabBars()
+            M.tabBarsAt = ts
+        end
+
+        local target
+        for _, bar in ipairs(M.tabBars or {}) do
+            if bar and il2cpp.alive(bar.gameObject) then
+                target = M.findSelectedTab(bar)
+                if target then break end
+            end
+        end
+
+        if not target then
+            if M.pill and M.pill.img then pcall(function() M.pill.img.enabled = false end) end
+            return false
+        end
+
+        local pill = M.ensurePill()
+        if not pill then return false end
+
+        local w = math.max(72, target.w - 16)
+        local h = math.min(56, target.h - 16)
+        if h < 36 then h = math.min(48, target.h) end
+        pcall(function()
+            local t, img = pill.t, pill.img
+            t:SetParent(target.root, false)
+            t.anchorMin = { 0.5, 0.5 }
+            t.anchorMax = { 0.5, 0.5 }
+            t.pivot = { 0.5, 0.5 }
+            t.anchoredPosition = { 0, 0 }
+            t.sizeDelta = { w, h }
+            pcall(function() t:SetAsFirstSibling() end)
+            img.enabled = true
+            img.raycastTarget = false
+            img.sprite = roundedSprite(math.floor(h / 2))
+            pcall(function() img.type = 1 end)
+            -- 半透明主题色叠加：不依赖原生文字配色，深浅色背景上都较稳妥
+            img.color = M.role("primary", 0.26)
+        end)
+        return true
     end
 
     -- ------------------------------------------------------------------------
@@ -785,6 +979,7 @@ local function newInstance()
 
     function M.tick()
         if not M.active then return end
+        if M.tabSkin then pcall(function() M.syncTabs(false) end) end
         if not M.nativeScan then return end
         if M.inSongOff and scene() == "Level" then return end
         if now() - M.lastScan >= M.scanInterval then
@@ -795,7 +990,10 @@ local function newInstance()
     function M.onScene(name)
         if not M.active then return end
         M.lastScene = name
+        M.tabBars = nil
         after(0.6, function() if M.active then M.scanNow() end end)
+        after(0.9, function() if M.active then M.syncTabs(true) end end)
+        after(2.0, function() if M.active then M.syncTabs(true) end end)
         after(1.8, function() if M.active then M.scanNow() end end)
     end
 
@@ -853,7 +1051,23 @@ local function newInstance()
                         bits[#bits + 1] = ("Text %q size=%s a=%.2f"):format(s, tostring(txt.fontSize),
                             txt.color and txt.color[4] or 1)
                     end
-                    if btn and il2cpp.alive(btn) then bits[#bits + 1] = "Button" end
+                    if btn and il2cpp.alive(btn) then
+                        bits[#bits + 1] = "Button"
+                        pcall(function()
+                            local anim = go:GetComponent(UE.Animator)
+                            if anim then
+                                local ok, v = pcall(function() return anim:GetBool("Selected") end)
+                                if ok then bits[#bits + 1] = "Selected=" .. tostring(v) end
+                            end
+                        end)
+                        pcall(function()
+                            local ls = t.localScale
+                            local sx = ls and (ls.x or ls[1]) or 1
+                            if math.abs(sx - 1) > 0.03 then
+                                bits[#bits + 1] = ("scale=%.2f"):format(sx)
+                            end
+                        end)
+                    end
                     lines[#lines + 1] = table.concat(bits, "  |  ")
                 end
                 for i = 0, t.childCount - 1 do walk(t:GetChild(i), depth + 1) end
@@ -967,6 +1181,11 @@ local function publishApi(m)
                 m.listeners[#m.listeners + 1] = fn
             end
         end,
+        -- 立即同步一次底部标签选中胶囊（切页/其他 mod 改标签后可手动调用）
+        refreshTabs = function()
+            if m and m.active then return m.syncTabs(true) end
+            return false
+        end,
     }
     _G.MD3 = api
     phigrospp.md3 = api
@@ -1017,6 +1236,10 @@ local function buildSettings()
     settings.outline = setting(T.outline, false, {
         tab = TAB, category = T.catLook,
         hint = T.outlineHint,
+    })
+    settings.tabs = setting(T.tabs, true, {
+        tab = TAB, category = T.catLook,
+        hint = T.tabsHint,
     })
 
     settings.kit = setting(T.kit, true, {
@@ -1125,6 +1348,8 @@ local function syncSettings(m)
     m.inSongOff = settings.inSong and settings.inSong()
     if m.inSongOff == nil then m.inSongOff = true end
     m.useFont = settings.font and settings.font() or false
+    m.tabSkin = settings.tabs and settings.tabs()
+    if m.tabSkin == nil then m.tabSkin = true end
 end
 
 -- ============================================================================
@@ -1170,6 +1395,12 @@ if not hub then
             end
         elseif label == T.kit then
             if m.kitAdapt then m.installHooks() else m.uninstallHooks() end
+        elseif label == T.tabs then
+            if m.tabSkin then
+                after(0.2, function() if m.active then m.syncTabs(true) end end)
+            else
+                m.clearPills()
+            end
         elseif label == T.scan then
             m.lastScan = 0
         elseif label == T.alpha or label == T.seed or label == T.radius then
@@ -1206,7 +1437,13 @@ local ok, err = pcall(function()
         instance.active = true
         instance.installHooks()
         publishApi(instance)
-        after(0.8, function() if instance.active then instance.scanNow() end end)
+        after(0.8, function()
+            if instance.active then
+                instance.scanNow()
+                instance.syncTabs(true)
+            end
+        end)
+        after(2.2, function() if instance.active then instance.syncTabs(true) end end)
         print(("[MD3] Material You v%s loaded (seed/radius ready)"):format(MD3_VERSION))
     else
         instance.active = false
